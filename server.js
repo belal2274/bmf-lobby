@@ -27,8 +27,25 @@ function limited(ip, max) {
 // Impostor's final guess from ~10 choices (built by a knower's app). 2 players: right +5, wrong/none -2 (replaces the vote scoring). 3+: right +3, wrong/none -2 on top of the normal scoring.
 const G2_WIN = 5, G2_LOSE = -2, G3_WIN = 3, G3_LOSE = -2, G2_GRACE = 90, G3_GRACE = 45;
 const IMP_MIN = 5; // undiscovered impostor: room under 5 players = 5 points; 5 or more = number of players who did not pick them
-function newRound(ids) {
-  return { ids, imp: ids[crypto.randomInt(ids.length)], r: crypto.randomInt(2147483647), seen: new Set(), ready: new Set(), startAt: 0, goAt: 0, votes: new Map(), result: null, voice: new Set(), mail: new Map() };
+// Impostor pick: random, but a repeat of the last impostor is unlikely and nobody is impostor 3 times in a row. Players picked less often lately get a better chance. No fixed order.
+function pickImp(ids, hist) {
+  hist = (hist || []).filter(x => ids.indexOf(x) >= 0).slice(-10);
+  const last = hist.length ? hist[hist.length - 1] : null;
+  let streak = 0; for (let i = hist.length - 1; i >= 0 && hist[i] === last; i--) streak++;
+  const w = ids.map(id => {
+    const cnt = hist.filter(x => x === id).length;
+    let x = 1 / Math.pow(1 + cnt, 1.5);
+    if (id === last) x = streak >= 2 ? 0 : x * 0.2;
+    return x;
+  });
+  const tot = w.reduce((a, b) => a + b, 0);
+  if (!(tot > 0)) return ids[crypto.randomInt(ids.length)];
+  let r = (crypto.randomInt(1000000000) / 1000000000) * tot;
+  for (let i = 0; i < ids.length; i++) { r -= w[i]; if (r < 0) return ids[i]; }
+  return ids[ids.length - 1];
+}
+function newRound(ids, hist) {
+  return { ids, imp: pickImp(ids, hist), r: crypto.randomInt(2147483647), seen: new Set(), ready: new Set(), startAt: 0, goAt: 0, votes: new Map(), result: null, voice: new Set(), mail: new Map() };
 }
 function resolve(room) {
   const st0 = room.started;
@@ -493,7 +510,8 @@ http.createServer((req, res) => {
           for (let tries = 0; tries < 20; tries++) { const c2 = String(cat) + code[1] + String(1000 + crypto.randomInt(1000)).slice(1); if (!rooms.has(c2)) { nc = c2; break; } }
           if (!nc || rooms.size >= MAX_ROOMS) return send(res, 429, 'busy');
           const ids = st.ids.slice();
-          rooms.set(nc, { fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(newRound(ids), { voice: new Set(st.voice) }), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
+          const ns = newRound(ids, room.imps);
+          rooms.set(nc, { fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
           room.next = nc;
         }
         return send(res, 200, JSON.stringify(stateOf(room, cid, d.s)), J);
@@ -512,7 +530,8 @@ http.createServer((req, res) => {
       room.msgs.push(s);
       for (const c of room.clients) c.res.write('data: ' + s + '\n\n');
       if (room.roster.length === room.n) {
-        room.started = newRound(room.roster.slice());
+        room.started = newRound(room.roster.slice(), room.imps);
+        room.imps = (room.imps || []).concat(room.started.imp).slice(-12);
         for (const c of room.clients) sendRole(room, c);
       }
       send(res, 200, 'ok');
