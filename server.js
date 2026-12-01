@@ -27,25 +27,18 @@ function limited(ip, max) {
 // Impostor's final guess from ~10 choices (built by a knower's app). 2 players: right +5, wrong/none -2 (replaces the vote scoring). 3+: right +3, wrong/none -2 on top of the normal scoring.
 const G2_WIN = 5, G2_LOSE = -2, G3_WIN = 3, G3_LOSE = -2, G2_GRACE = 90, G3_GRACE = 45;
 const IMP_MIN = 5; // undiscovered impostor: room under 5 players = 5 points; 5 or more = number of players who did not pick them
-// Impostor pick: random, but a repeat of the last impostor is unlikely and nobody is impostor 3 times in a row. Players picked less often lately get a better chance. No fixed order.
-function pickImp(ids, hist) {
-  hist = (hist || []).filter(x => ids.indexOf(x) >= 0).slice(-10);
-  const last = hist.length ? hist[hist.length - 1] : null;
-  let streak = 0; for (let i = hist.length - 1; i >= 0 && hist[i] === last; i--) streak++;
-  const w = ids.map(id => {
-    const cnt = hist.filter(x => x === id).length;
-    let x = 1 / Math.pow(1 + cnt, 1.5);
-    if (id === last) x = streak >= 2 ? 0 : x * 0.2;
-    return x;
-  });
-  const tot = w.reduce((a, b) => a + b, 0);
-  if (!(tot > 0)) return ids[crypto.randomInt(ids.length)];
-  let r = (crypto.randomInt(1000000000) / 1000000000) * tot;
-  for (let i = 0; i < ids.length; i++) { r -= w[i]; if (r < 0) return ids[i]; }
-  return ids[ids.length - 1];
-}
-function newRound(ids, hist) {
-  return { ids, imp: pickImp(ids, hist), r: crypto.randomInt(2147483647), seen: new Set(), ready: new Set(), startAt: 0, goAt: 0, votes: new Map(), result: null, voice: new Set(), mail: new Map() };
+// Impostor pick: plain uniform random (crypto), independent each round.
+function pickImp(ids) { return ids[crypto.randomInt(ids.length)]; } // plain uniform random: every player has the same chance in every round, no history, no weights
+const WORDS = (() => { try { return JSON.parse(require('fs').readFileSync(require('path').join(__dirname, 'words.json'), 'utf8')); } catch (e) { console.log('words.json missing', e.message); return { safe: [], lists: [], icons: {} }; } })();
+// the word bank lives only here: the clients get the one word of their own round (the impostor gets none)
+function wordListFor(code, room) { const c = (+code[0] || 1) - 1; return (c === 0 && room.fam && room.fam.size) ? WORDS.safe : (WORDS.lists[c] || WORDS.lists[0] || []); }
+function dispWord(w) { return /^\S+\s+\S/.test(w) && !/[\u0600-\u06FFA-Za-z]/.test(w.split(/\s/)[0]) ? w : ((WORDS.icons && WORDS.icons[w]) ? WORDS.icons[w] + ' ' + w : w); }
+function wtext(w) { const m = /^(\S+)\s+(.+)$/.exec(w); return (m && !/[\u0600-\u06FFA-Za-z]/.test(m[1])) ? m[2] : w; }
+function mediaFor(c, w) { const t = wtext(w); return { p: c === 2 ? ((WORDS.posters || {})[t] || null) : null, h: c !== 2 ? ((WORDS.photos || {})[c + ':' + t] || null) : null, i: (WORDS.img || {})[c + ':' + t] || null }; }
+function newRound(ids, hist, list, c) {
+  const L = list && list.length ? list : ['?'];
+  const word = dispWord(L[crypto.randomInt(L.length)]);
+  return { ids, imp: pickImp(ids, hist), word, media: mediaFor(c, word), list: L, seen: new Set(), ready: new Set(), startAt: 0, goAt: 0, votes: new Map(), result: null, voice: new Set(), mail: new Map() };
 }
 function resolve(room) {
   const st0 = room.started;
@@ -82,7 +75,7 @@ function resolveFinal(room) {
   const votes = {}; for (const [a, b] of st.votes) votes[a] = b;
   let win = [];
   if (room.round >= room.rounds) { const mx = Math.max.apply(null, st.ids.map(id => tot[id])); win = st.ids.filter(id => tot[id] === mx); }
-  st.result = { win, bonus: win.length ? Math.floor(10 / win.length) : 0, imp: st.imp, r: st.r, votes, d, tot, disc: two ? !(st.g2 && st.g2.ok === true) : disc, g2: (st.g2 && st.g2.opts) ? { two, ok: st.g2.ok === true, pick: st.g2.pick != null ? st.g2.opts[st.g2.pick] : null, real: st.g2.opts[st.g2.k] } : (two ? { two, ok: false, pick: null, real: null } : null), round: room.round, rounds: room.rounds, at: Date.now() };
+  st.result = { win, bonus: win.length ? Math.floor(10 / win.length) : 0, imp: st.imp, w: st.word, votes, d, tot, disc: two ? !(st.g2 && st.g2.ok === true) : disc, g2: (st.g2 && st.g2.opts) ? { two, ok: st.g2.ok === true, pick: st.g2.pick != null ? st.g2.opts[st.g2.pick] : null, real: st.g2.opts[st.g2.k] } : (two ? { two, ok: false, pick: null, real: null } : null), round: room.round, rounds: room.rounds, at: Date.now() };
   room.hist = room.hist || {}; room.hist[room.round] = { d, win: win.slice(), bonus: st.result.bonus, ids: st.ids.slice() };
 }
 const ABSENT_MS = 45000;
@@ -154,7 +147,7 @@ function sendRole(room, cl) {
   const st = room.started;
   if (!st || st.ids.indexOf(cl.cid) < 0 || cl.ok === false) return;
   const isImp = st.imp === cl.cid;
-  cl.res.write('data: ' + JSON.stringify({ t: 'role', imp: isImp, r: isImp ? null : st.r }) + '\n\n');
+  cl.res.write('data: ' + JSON.stringify({ t: 'role', imp: isImp, w: isImp ? null : st.word, m: isImp ? null : st.media }) + '\n\n');
 }
 function send(res, code, body, extra) {
   res.writeHead(code, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS, extra || {}));
@@ -165,7 +158,7 @@ function send(res, code, body, extra) {
 const CATALOG = (() => { try { return JSON.parse(require('fs').readFileSync(require('path').join(__dirname, 'catalog.json'), 'utf8')); } catch (e) { console.log('catalog.json missing', e.message); return { stickers: [], sounds: [], frames: [] }; } })();
 const PRICES = new Map();
 for (const k of ['stickers', 'sounds', 'frames']) for (const x of CATALOG[k]) PRICES.set(x.id, x.price | 0);
-const RULES = Object.assign({ reveal: 10, ask: 60, ans: 60, gap: 12, sound_cd: 30, sticker_cd: 10, disc: 300, cap: 3600, dur_min: 1, dur_max: 60 }, CATALOG.rules || {});
+const RULES = Object.assign({ reveal: 0, ask: 60, ans: 60, gap: 12, sound_cd: 30, sticker_cd: 10, disc: 300, cap: 3600, dur_min: 1, dur_max: 60 }, CATALOG.rules || {});
 const itemPrice = id => PRICES.get(String(id)) || 0;
 const ADULT = new Set((CATALOG.stickers || []).concat(CATALOG.sounds || []).filter(x => x.adult).map(x => x.id)); // regular edition only
 // ---- accounts (Supabase REST when SUPA_URL + SUPA_KEY are set, in-memory otherwise) ----
@@ -481,7 +474,7 @@ http.createServer((req, res) => {
         }
         if (d.t === 'reveal') {
           if (!st.result) return send(res, 403, 'later'); // the impostor and the word are never given out while the round is running
-          return send(res, 200, JSON.stringify({ imp: st.imp, r: st.r }), J);
+          return send(res, 200, JSON.stringify({ imp: st.imp, w: st.word }), J);
         }
         if (d.t === 'ready' && !st.startAt) {
           st.ready.add(cid);
@@ -493,10 +486,13 @@ http.createServer((req, res) => {
         }
         if ((d.t === 'opts' || d.t === 'pick') && !st.result) {
           const g = st.g2 = st.g2 || { opts: null, k: null, pick: null, ok: null };
-          if (d.t === 'opts' && cid !== st.imp && !g.opts && Array.isArray(d.w)) {
-            const w = d.w.slice(0, 12).map(x => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, 40));
-            const k = Math.floor(+d.k);
-            if (w.length >= 4 && w.every(x => x) && new Set(w).size === w.length && Number.isFinite(k) && k >= 0 && k < w.length) { g.opts = w; g.k = k; }
+          if (d.t === 'opts' && cid !== st.imp && !g.opts) {
+            // the server builds the 10 choices itself: the real word plus 9 others of the same list, shuffled
+            const pool = st.list.map(dispWord).filter(x => x !== st.word);
+            for (let i = pool.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+            const w = pool.slice(0, 9).concat([st.word]);
+            for (let i = w.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [w[i], w[j]] = [w[j], w[i]]; }
+            g.opts = w; g.k = w.indexOf(st.word);
           } else if (d.t === 'pick' && cid === st.imp && st.goAt && g.opts && g.pick == null && (st.ids.length === 2 || st.gwait)) {
             const i = Math.floor(+d.i);
             if (Number.isFinite(i) && i >= 0 && i < g.opts.length) { g.pick = i; g.ok = i === g.k; resolveFinal(room); }
@@ -517,7 +513,7 @@ http.createServer((req, res) => {
           for (let tries = 0; tries < 20; tries++) { const c2 = String(cat) + code[1] + String(1000 + crypto.randomInt(1000)).slice(1); if (!rooms.has(c2)) { nc = c2; break; } }
           if (!nc || rooms.size >= MAX_ROOMS) return send(res, 429, 'busy');
           const ids = st.ids.slice();
-          const ns = newRound(ids, room.imps);
+          const ns = newRound(ids, room.imps, wordListFor(nc, room), (+nc[0] || 1) - 1);
           rooms.set(nc, { sec: Object.assign({}, room.sec || {}), fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
           room.next = nc;
         }
@@ -538,7 +534,7 @@ http.createServer((req, res) => {
       room.msgs.push(s);
       for (const c of room.clients) c.res.write('data: ' + s + '\n\n');
       if (room.roster.length === room.n) {
-        room.started = newRound(room.roster.slice(), room.imps);
+        room.started = newRound(room.roster.slice(), room.imps, wordListFor(code, room), (+code[0] || 1) - 1);
         room.imps = (room.imps || []).concat(room.started.imp).slice(-12);
         for (const c of room.clients) sendRole(room, c);
       }
