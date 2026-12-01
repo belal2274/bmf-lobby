@@ -149,9 +149,10 @@ function stateOf(room, cid, since) {
     rd: st.ready.size, rm: st.ready.has(cid), ca: st.startAt ? st.startAt - now : null, sn: st.seen.has(cid),
     g2: { opts: (st.g2 && st.g2.opts) || null, gw: st.gwait ? Math.max(0, st.gwait + G3_GRACE * 1000 - now) : null }, vt: st.votes.size, mine: st.votes.get(cid) || null, round: room.round, rounds: room.rounds, dur: room.dur || 180, vm: room.vm || 'ext', rv: st.revealAt && !st.goAt ? Math.max(0, st.revealAt - now) : null, tk: st.tk && !st.result ? { ph: st.tk.ph, a: st.tk.a, t: st.tk.t, u: st.tk.ph === 'done' ? 0 : Math.max(0, st.tk.u - now), nq: st.tk.nq || 0, cyc: st.tk.cyc, pv: st.tk.pv || null, cd: st.tk.ph === 'ask' && st.tk.a === cid ? candFor(st, st.tk, cid) : null } : null, qr: st.rv ? st.rv.size : 0, qm: !!(st.rv && st.rv.has(cid)), qa: voteOpen(st), lead: room.leader, res: st.result, fx: (st.fx || []).filter(e => e.i > (+since || 0) && !(ADULT.has(e.k) && room.fam && room.fam.has(cid))), fxs: st.fxs || 0 };
 }
+const OKKEY = k => typeof k === 'string' && k.length >= 12 && k.length <= 64;
 function sendRole(room, cl) {
   const st = room.started;
-  if (!st || st.ids.indexOf(cl.cid) < 0) return;
+  if (!st || st.ids.indexOf(cl.cid) < 0 || cl.ok === false) return;
   const isImp = st.imp === cl.cid;
   cl.res.write('data: ' + JSON.stringify({ t: 'role', imp: isImp, r: isImp ? null : st.r }) + '\n\n');
 }
@@ -403,12 +404,14 @@ http.createServer((req, res) => {
   if (limited(ip, 1500)) return send(res, 429, 'slow down');
   if (req.method === 'GET') {
     const room = rooms.get(code);
+    if (!OKKEY(u.searchParams.get('k'))) return send(res, 426, 'update required: this app version is no longer supported, please install the new version');
     if (!room) return send(res, 404, 'no room');
     if (room.clients.size >= MAX_CLIENTS) return send(res, 429, 'room busy');
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' }, CORS));
     res.write('retry: 2000\n\n');
     for (const d of room.msgs) res.write('data: ' + d + '\n\n');
     const cl = { res, cid: /^[A-Za-z0-9_-]{1,20}$/.test(u.searchParams.get('c') || '') ? u.searchParams.get('c') : '' };
+    { const kk = String(u.searchParams.get('k') || ''), sc = room.sec && room.sec[cl.cid]; cl.ok = !sc || (kk.length >= 12 && kk.length <= 64 && sha(kk) === sc); } // a player's role goes only to the stream that holds that player's secret key (ids are public in the roster)
     room.clients.add(cl);
     sendRole(room, cl);
     const ka = setInterval(() => res.write(': ka\n\n'), 20000);
@@ -423,6 +426,7 @@ http.createServer((req, res) => {
       try { d = JSON.parse(body); } catch (e) { return send(res, 400, 'bad json'); }
       const TYPES = ['j', 'l', 'reveal', 'seen', 'state', 'again', 'ready', 'vote', 'close', 'vjoin', 'vleave', 'sig', 'sigpoll', 'fx', 'ask', 'tdone', 'opts', 'pick', 'qrdy'];
       if (!d || TYPES.indexOf(d.t) < 0 || typeof d.c !== 'string' || !/^[A-Za-z0-9_-]{1,20}$/.test(d.c)) return send(res, 400, 'bad msg');
+      if (!OKKEY(d.sk)) return send(res, 426, 'update required: this app version is no longer supported, please install the new version');
       let room = rooms.get(code);
       if (!room) {
         const n = +code[1];
@@ -438,6 +442,9 @@ http.createServer((req, res) => {
       const cid = String(d.c).slice(0, 20);
       room.t = Date.now();
       const J = { 'Content-Type': 'application/json' };
+      const skh = typeof d.sk === 'string' && d.sk.length >= 12 && d.sk.length <= 64 ? sha(d.sk) : '';
+      room.sec = room.sec || {};
+      if (room.sec[cid] && room.sec[cid] !== skh) return send(res, 403, 'no'); // every action of a player needs that player's own secret key
       const st = room.started;
       if (st && st.ids.indexOf(cid) >= 0) { st.pres = st.pres || {}; st.pres[cid] = Date.now(); }
       if (['reveal', 'seen', 'state', 'again', 'ready', 'vote', 'close', 'vjoin', 'vleave', 'sig', 'sigpoll', 'fx', 'ask', 'tdone', 'opts', 'pick', 'qrdy'].indexOf(d.t) >= 0) {
@@ -473,7 +480,7 @@ http.createServer((req, res) => {
           return send(res, 200, JSON.stringify({ m: q, vc: [...st.voice] }), J);
         }
         if (d.t === 'reveal') {
-          if (!st.result && st.startAt) return send(res, 403, 'later'); // old app versions never send 'ready', so they keep the old reveal flow
+          if (!st.result) return send(res, 403, 'later'); // the impostor and the word are never given out while the round is running
           return send(res, 200, JSON.stringify({ imp: st.imp, r: st.r }), J);
         }
         if (d.t === 'ready' && !st.startAt) {
@@ -511,7 +518,7 @@ http.createServer((req, res) => {
           if (!nc || rooms.size >= MAX_ROOMS) return send(res, 429, 'busy');
           const ids = st.ids.slice();
           const ns = newRound(ids, room.imps);
-          rooms.set(nc, { fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
+          rooms.set(nc, { sec: Object.assign({}, room.sec || {}), fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
           room.next = nc;
         }
         return send(res, 200, JSON.stringify(stateOf(room, cid, d.s)), J);
@@ -523,6 +530,7 @@ http.createServer((req, res) => {
       } else {
         if (room.roster.indexOf(cid) >= 0 || room.roster.length >= room.n) return send(res, 200, 'ok');
         room.roster.push(cid);
+        if (skh && !room.sec[cid]) room.sec[cid] = skh;
         if (d.v === 'fam') { room.fam = room.fam || new Set(); room.fam.add(cid); }
         { const un = String(d.u || '').trim().toLowerCase(); if (/^[a-z0-9_\u0600-\u06ff]{3,20}$/.test(un)) { room.acct = room.acct || {}; room.acct[cid] = un; } }
       }
