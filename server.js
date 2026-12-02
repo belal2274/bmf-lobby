@@ -40,6 +40,14 @@ function newRound(ids, hist, list, c) {
   const word = dispWord(L[crypto.randomInt(L.length)]);
   return { ids, imp: pickImp(ids, hist), word, media: mediaFor(c, word), list: L, seen: new Set(), ready: new Set(), startAt: 0, goAt: 0, votes: new Map(), result: null, voice: new Set(), mail: new Map() };
 }
+function mkOpts(st) {
+  // the 10 last-guess choices: the real word plus 9 others of the same list, shuffled
+  const pool = st.list.map(dispWord).filter(x => x !== st.word);
+  for (let i = pool.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+  const w = pool.slice(0, 9).concat([st.word]);
+  for (let i = w.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [w[i], w[j]] = [w[j], w[i]]; }
+  return { opts: w, k: w.indexOf(st.word), pick: null, ok: null };
+}
 function resolve(room) {
   const st0 = room.started;
   if (st0 && st0.ids.length > 2 && !st0.result) { // 3+ players: after the votes the impostor gets one last guess (10 choices)
@@ -84,11 +92,14 @@ function advance(room) {
   if (!st || st.result) return;
   if (!st.goAt && st.revealAt && now >= st.revealAt) st.goAt = st.revealAt;
   if (!st.goAt) return;
+  // 2 players on an external call: when the discussion timer ends the server itself opens the impostor's
+  // guess phase - the knower sees the countdown and a missing impostor resolves after G3_GRACE, not G2_GRACE
+  if (st.ids.length === 2 && room.vm !== 'game' && !st.gwait && !(st.g2 && st.g2.pick != null) && now - st.goAt > (room.dur || 180) * 1000) { if (!(st.g2 && st.g2.opts)) st.g2 = mkOpts(st); st.gwait = now; } // the knower's client may have pre-posted opts; the phase opens at timer end either way
   if (st.gwait) { if (now - st.gwait > G3_GRACE * 1000) resolveFinal(room); return; }
   if (now - st.goAt > RULES.cap * 1000) { resolve(room); return; }
   if (st.ids.length === 2 && room.vm !== 'game' && now - st.goAt > ((room.dur || 180) + G2_GRACE) * 1000) { resolveFinal(room); return; }
   // a player who left (no contact for ABSENT_MS) keeps their seat but is not waited for when voting
-  if (st.votes.size > 0 && st.ids.every(id => id === st.imp || st.votes.has(id) || now - ((st.pres && st.pres[id]) || st.goAt) > ABSENT_MS)) { resolve(room); return; }
+  if (st.votes.size > 0 && st.ids.every(id => id === st.imp || (st.left && st.left.has(id)) || st.votes.has(id) || now - ((st.pres && st.pres[id]) || st.goAt) > ABSENT_MS)) { resolve(room); return; }
   const ord = st.ids;
   if (room.vm !== 'game') return; // external call: no question system at all
   let tk = st.tk;
@@ -126,7 +137,7 @@ function voteOpen(st) {
   if (st.ids.length < 3) return true;
   if (st.vopen) return true;
   const now = Date.now(), rv = st.rv || new Set();
-  if (st.ids.every(id => rv.has(id) || now - ((st.pres && st.pres[id]) || st.goAt) > ABSENT_MS)) { st.vopen = true; return true; }
+  if (st.ids.every(id => rv.has(id) || (st.left && st.left.has(id)) || now - ((st.pres && st.pres[id]) || st.goAt) > ABSENT_MS)) { st.vopen = true; return true; }
   return false;
 }
 function talkAct(room, cid, d) {
@@ -488,12 +499,7 @@ http.createServer((req, res) => {
         if ((d.t === 'opts' || d.t === 'pick') && !st.result) {
           const g = st.g2 = st.g2 || { opts: null, k: null, pick: null, ok: null };
           if (d.t === 'opts' && cid !== st.imp && !g.opts) {
-            // the server builds the 10 choices itself: the real word plus 9 others of the same list, shuffled
-            const pool = st.list.map(dispWord).filter(x => x !== st.word);
-            for (let i = pool.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [pool[i], pool[j]] = [pool[j], pool[i]]; }
-            const w = pool.slice(0, 9).concat([st.word]);
-            for (let i = w.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [w[i], w[j]] = [w[j], w[i]]; }
-            g.opts = w; g.k = w.indexOf(st.word);
+            const ng = mkOpts(st); g.opts = ng.opts; g.k = ng.k;
           } else if (d.t === 'pick' && cid === st.imp && st.goAt && g.opts && g.pick == null && (st.ids.length === 2 || st.gwait)) {
             const i = Math.floor(+d.i);
             if (Number.isFinite(i) && i >= 0 && i < g.opts.length) { g.pick = i; g.ok = i === g.k; resolveFinal(room); }
@@ -510,9 +516,13 @@ http.createServer((req, res) => {
           const last = room.round >= room.rounds;
           if (last && !d.ng) return send(res, 400, 'finished');
           const cat = Math.max(1, Math.min(9, +d.cat || +code[0]));
-          // players who left (silent for 90s+) are dropped for the next game; the rest continue (minimum 2)
-          const aliveIds = st.ids.filter(id => id === cid || now - ((st.pres && st.pres[id]) || 0) < 90000);
-          const keepIds = aliveIds.length >= 2 ? aliveIds : st.ids.slice(); const nn = keepIds.length;
+          // explicit leavers are always dropped; players silent 90s+ are dropped while at least 2 remain
+          const left = st.left || new Set();
+          const nonLeft = st.ids.filter(id => !left.has(id));
+          const aliveIds = nonLeft.filter(id => id === cid || now - ((st.pres && st.pres[id]) || 0) < 90000);
+          const keepIds = aliveIds.length >= 2 ? aliveIds : nonLeft;
+          if (keepIds.length < 2) return send(res, 400, 'no players');
+          const nn = keepIds.length;
           let nc = '';
           for (let tries = 0; tries < 20; tries++) { const c2 = String(cat) + String(nn) + String(1000 + crypto.randomInt(1000)).slice(1); if (!rooms.has(c2)) { nc = c2; break; } }
           if (!nc || rooms.size >= MAX_ROOMS) return send(res, 429, 'busy');
@@ -541,6 +551,19 @@ http.createServer((req, res) => {
             return send(res, 200, 'ok');
           }
         }
+      }
+      if (room.started && d.t === 'l') {
+        // explicit leave mid-game: out of voting waits and out of the next round
+        const st2 = room.started;
+        if (st2.ids.indexOf(cid) >= 0 && (!room.sec || !room.sec[cid] || room.sec[cid] === skh)) {
+          st2.left = st2.left || new Set();
+          if (!st2.left.has(cid)) {
+            st2.left.add(cid);
+            const sl3 = JSON.stringify({ t: 'l', c: cid, v: room.fam && room.fam.has(cid) ? 'fam' : 'full', n: '', f: '', a: '' });
+            room.msgs.push(sl3); for (const c of room.clients) c.res.write('data: ' + sl3 + '\n\n');
+          }
+        }
+        return send(res, 200, 'ok');
       }
       if (room.started) return send(res, 200, 'ok');
       if (d.t === 'l') {
