@@ -449,7 +449,7 @@ http.createServer((req, res) => {
         if (d.t === 'fx') {
           const id = String(d.k || '');
           if (!st.goAt || !/^[sa]/.test(id) || !itemPrice(id)) return send(res, 400, 'bad fx');
-          if (ADULT.has(id) && room.fam && room.fam.has(cid)) return send(res, 400, 'bad fx');
+          if (ADULT.has(id) && room.fam && room.fam.size) return send(res, 400, 'bad fx'); // one family player in the room: nothing adult for anyone
           st.fx = st.fx || []; st.fxs = st.fxs || 0;
           const snd = id.charAt(0) === 'a';
           if (snd && room.vm === 'game' && !(st.tk && st.tk.ph === 'gap')) return send(res, 409, 'no sound now'); // sounds only in the pause between questions
