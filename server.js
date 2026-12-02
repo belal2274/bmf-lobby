@@ -52,7 +52,9 @@ function resolve(room) {
   const st0 = room.started;
   if (st0 && st0.ids.length > 2 && !st0.result) { // 3+ players: after the votes the impostor gets one last guess (10 choices)
     if (st0.gwait) return;
-    if (st0.g2 && st0.g2.opts && st0.g2.pick == null) { st0.gwait = Date.now(); return; }
+    if (st0.g2 && st0.g2.pick != null) { resolveFinal(room); return; }
+    if (!(st0.g2 && st0.g2.opts)) st0.g2 = mkOpts(st0); // the server builds the choices itself: the impostor always gets the last guess, even if every knower client is gone
+    st0.gwait = Date.now(); return;
   }
   resolveFinal(room);
 }
