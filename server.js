@@ -139,7 +139,7 @@ function stateOf(room, cid, since) {
   advance(room);
   const st = room.started, now = Date.now();
   return { k: st.seen.size, n: st.ids.length, el: st.goAt ? now - st.goAt : null, nx: room.next || null,
-    rd: st.ready.size, rm: st.ready.has(cid), ca: st.startAt ? st.startAt - now : null, sn: st.seen.has(cid),
+    sw: st.swap || null, rd: st.ready.size, rm: st.ready.has(cid), ca: st.startAt ? st.startAt - now : null, sn: st.seen.has(cid),
     g2: { opts: (st.g2 && st.g2.opts) || null, gw: st.gwait ? Math.max(0, st.gwait + G3_GRACE * 1000 - now) : null }, vt: st.votes.size, mine: st.votes.get(cid) || null, round: room.round, rounds: room.rounds, dur: room.dur || 180, vm: room.vm || 'ext', rv: st.revealAt && !st.goAt ? Math.max(0, st.revealAt - now) : null, tk: st.tk && !st.result ? { ph: st.tk.ph, a: st.tk.a, t: st.tk.t, u: st.tk.ph === 'done' ? 0 : Math.max(0, st.tk.u - now), nq: st.tk.nq || 0, cyc: st.tk.cyc, pv: st.tk.pv || null, cd: st.tk.ph === 'ask' && st.tk.a === cid ? candFor(st, st.tk, cid) : null } : null, qr: st.rv ? st.rv.size : 0, qm: !!(st.rv && st.rv.has(cid)), qa: voteOpen(st), lead: room.leader, res: st.result, fx: (st.fx || []).filter(e => e.i > (+since || 0) && !(ADULT.has(e.k) && room.fam && room.fam.has(cid))), fxs: st.fxs || 0 };
 }
 const OKKEY = k => typeof k === 'string' && k.length >= 12 && k.length <= 64;
@@ -434,6 +434,7 @@ http.createServer((req, res) => {
       delete d.host;
       const cid = String(d.c).slice(0, 20);
       room.t = Date.now();
+      room.seen = room.seen || {}; room.seen[cid] = Date.now();
       const J = { 'Content-Type': 'application/json' };
       const skh = typeof d.sk === 'string' && d.sk.length >= 12 && d.sk.length <= 64 ? sha(d.sk) : '';
       room.sec = room.sec || {};
@@ -509,15 +510,37 @@ http.createServer((req, res) => {
           const last = room.round >= room.rounds;
           if (last && !d.ng) return send(res, 400, 'finished');
           const cat = Math.max(1, Math.min(9, +d.cat || +code[0]));
+          // players who left (silent for 90s+) are dropped for the next game; the rest continue (minimum 2)
+          const aliveIds = st.ids.filter(id => id === cid || now - ((st.pres && st.pres[id]) || 0) < 90000);
+          const keepIds = aliveIds.length >= 2 ? aliveIds : st.ids.slice(); const nn = keepIds.length;
           let nc = '';
-          for (let tries = 0; tries < 20; tries++) { const c2 = String(cat) + code[1] + String(1000 + crypto.randomInt(1000)).slice(1); if (!rooms.has(c2)) { nc = c2; break; } }
+          for (let tries = 0; tries < 20; tries++) { const c2 = String(cat) + String(nn) + String(1000 + crypto.randomInt(1000)).slice(1); if (!rooms.has(c2)) { nc = c2; break; } }
           if (!nc || rooms.size >= MAX_ROOMS) return send(res, 429, 'busy');
-          const ids = st.ids.slice();
+          const ids = keepIds.slice();
           const ns = newRound(ids, room.imps, wordListFor(nc, room), (+nc[0] || 1) - 1);
-          rooms.set(nc, { sec: Object.assign({}, room.sec || {}), fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: room.n, msgs: room.msgs.slice(), clients: new Set(), roster: room.roster.slice(), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
+          rooms.set(nc, { sec: Object.assign({}, room.sec || {}), fam: new Set(room.fam || []), acct: Object.assign({}, room.acct || {}), n: nn, msgs: room.msgs.filter(m => { try { return keepIds.indexOf(JSON.parse(m).c) >= 0; } catch (e) { return true; } }), clients: new Set(), roster: room.roster.filter(id => keepIds.indexOf(id) >= 0), started: Object.assign(ns, { voice: new Set(st.voice) }), imps: (room.imps || []).concat(ns.imp).slice(-12), t: now, rounds: room.rounds, dur: room.dur, vm: room.vm, round: last ? 1 : room.round + 1, leader: room.leader, scores: last ? {} : Object.assign({}, room.scores) });
           room.next = nc;
         }
         return send(res, 200, JSON.stringify(stateOf(room, cid, d.s)), J);
+      }
+      if (room.started && d.t === 'j' && skh) {
+        // a player who lost the session (cleared storage, other device) re-enters a room whose game has not started yet: a seat held by a ghost (no connection, not ready, silent 20s+) is released to the newcomer
+        const st1 = room.started, n1 = Date.now();
+        if (st1.ids.indexOf(cid) < 0 && !st1.startAt && !st1.result) {
+          const live = new Set(Array.from(room.clients).map(c => c.cid));
+          const ghost = st1.ids.find(id => !live.has(id) && !st1.ready.has(id) && n1 - Math.max((st1.pres && st1.pres[id]) || 0, (room.seen && room.seen[id]) || 0) > 20000);
+          if (ghost) {
+            st1.ids[st1.ids.indexOf(ghost)] = cid; if (st1.imp === ghost) st1.imp = cid;
+            const ri = room.roster.indexOf(ghost); if (ri >= 0) room.roster[ri] = cid; else room.roster.push(cid);
+            delete room.sec[ghost]; room.sec[cid] = skh;
+            if (room.fam) { room.fam.delete(ghost); if (d.v === 'fam') room.fam.add(cid); }
+            const sj = JSON.stringify({ t: 'j', v: d.v === 'fam' ? 'fam' : 'full', c: cid, n: String(d.n || '').slice(0, 14), f: /^f\d{1,2}$/.test(String(d.f || '')) ? String(d.f) : '', a: String(d.a || '').slice(0, 4000) });
+            const sl2 = JSON.stringify({ t: 'l', c: ghost, v: 'full', n: '', f: '', a: '' });
+            room.msgs = room.msgs.concat([sl2, sj]); st1.swap = { o: ghost, c: cid, n: String(d.n || '').slice(0, 14), v: d.v === 'fam' ? 'fam' : 'full', f: /^f\d{1,2}$/.test(String(d.f || '')) ? String(d.f) : '', a: String(d.a || '').slice(0, 4000) };
+            for (const c of room.clients) { c.res.write('data: ' + sl2 + '\n\n'); c.res.write('data: ' + sj + '\n\n'); if (c.cid === cid) sendRole(room, c); }
+            return send(res, 200, 'ok');
+          }
+        }
       }
       if (room.started) return send(res, 200, 'ok');
       if (d.t === 'l') {
